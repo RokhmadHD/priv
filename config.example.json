@@ -1,0 +1,42 @@
+{
+  "providers": {
+    "ollama": {
+      "name": "Ollama Free",
+      "options": {
+        "baseURL": "http://localhost:3001/v1",
+        "apiKey": "isi-api-key-kamu"
+      },
+      "models": {
+        "model-id": {
+          "name": "model"
+        }
+      }
+    }
+  },
+  "main_model": "ollama/model-id",
+  "cheap_model": "ollama/model-id",
+  "max_tokens": 2048,
+  "summary_max_tokens": 512,
+  "context_window": 128000,
+  "max_history": 20,
+  "budget_warning": 0.8,
+  "compact_threshold": 0.7,
+  "max_steps": 24,
+  "max_retry": 2,
+  "tool_result_max_chars": 2000,
+  "memory_top_k": 4,
+  "stream_usage": true,
+  "mode": "balanced",
+  "permissions": "medium",
+  "workspace": "__WORKSPACE__",
+  "mcp": {
+    "command": "__MCP_BIN__",
+    "args": []
+  },
+  "paths": {
+    "data_dir": "~/.config/priv",
+    "log_dir": "~/.config/priv/logs",
+    "tool_results_dir": "~/.config/priv/tool_results"
+  },
+  "skills_dir": "~/Skills"
+}

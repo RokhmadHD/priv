@@ -1,0 +1,5 @@
+target/
+package-lock.json
+node_modules/
+*.db
+config.json
