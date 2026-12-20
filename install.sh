@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO="RokhmadHD/priv"
 PROJECT="priv"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 PREFIX=""
 BUILD=1
@@ -250,7 +250,7 @@ download_release() {
 
     local tag="$TAG"
     if [ -z "$tag" ]; then
-        tag="$(curl -fsSL "${auth_args[@]}" "https://api.github.com/repos/$REPO/releases/latest" \
+        tag="$(curl -fsSL ${auth_args[@]+"${auth_args[@]}"} "https://api.github.com/repos/$REPO/releases/latest" \
             | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
         if [ -z "$tag" ]; then
             if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -264,8 +264,8 @@ download_release() {
     local asset="priv-${tag}-${TARGET}.tar.gz"
     local url="https://github.com/$REPO/releases/download/$tag/$asset"
 
-    if curl -fsSL "${auth_args[@]}" -o "$TMP_WORK/$asset" "$url" 2>/dev/null; then
-        curl -fsSL "${auth_args[@]}" -o "$TMP_WORK/SHA256SUMS" \
+    if curl -fsSL ${auth_args[@]+"${auth_args[@]}"} -o "$TMP_WORK/$asset" "$url" 2>/dev/null; then
+        curl -fsSL ${auth_args[@]+"${auth_args[@]}"} -o "$TMP_WORK/SHA256SUMS" \
             "https://github.com/$REPO/releases/download/$tag/SHA256SUMS" 2>/dev/null || true
     elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
         gh release download "$tag" -R "$REPO" -D "$TMP_WORK" -p "$asset" -p "SHA256SUMS" >/dev/null 2>&1
