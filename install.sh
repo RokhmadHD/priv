@@ -2,11 +2,16 @@
 # Installer priv — chatbot TUI hemat token.
 # Mendukung: install dari source (cargo build) atau dari GitHub Release (binary siap pakai,
 # termasuk Android/Termux aarch64). Tampilan terminal bergaya TUI.
-set -euo pipefail
+set -eo pipefail
 
 REPO="RokhmadHD/priv"
 PROJECT="priv"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SRC_FILE="${BASH_SOURCE[0]:-$0}"
+if [ -f "$SRC_FILE" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "$SRC_FILE")" && pwd)"
+else
+    SCRIPT_DIR="$(pwd)"
+fi
 
 PREFIX=""
 BUILD=1
