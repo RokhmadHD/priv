@@ -64,14 +64,6 @@ jobs:
         with:
           tool: cross
 
-      - name: Setup Android NDK
-        if: matrix.android
-        id: ndk
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r27c
-          add-to-path: true
-
       - name: Install cargo-ndk
         if: matrix.android
         uses: taiki-e/install-action@v2
@@ -88,9 +80,10 @@ jobs:
 
       - name: Build (android)
         if: matrix.android
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: cargo ndk -t arm64-v8a -p 24 build --release --locked
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$ANDROID_NDK_LATEST_HOME}"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cargo ndk --platform 24 -t arm64-v8a build --release --locked
 
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
