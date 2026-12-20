@@ -37,9 +37,19 @@ cargo build --release
 
 Konfigurasi dicari di `~/.config/priv/config.json` (bisa diubah lewat env `PRIV_CONFIG`). Salin dari `config.example.json` jika belum ada.
 
+### Instalasi via script
+
+```bash
+./install.sh                    # build dari source lalu pasang ke PATH
+./install.sh --release          # unduh binary siap pakai dari GitHub Release (deteksi OS/arsitektur)
+./install.sh --no-mcp           # tanpa memasang binary private-mcp
+```
+
+Installer mendeteksi platform (Linux, macOS, Android/Termux aarch64), memverifikasi SHA256, memasang `priv` ke `~/.local/bin` (atau `/usr/local/bin`), dan menyiapkan config awal. Untuk repo privat, rilis diunduh memakai `gh auth` atau env `GITHUB_TOKEN`.
+
 ### Termux (Android)
 
-Di Termux (aarch64), unduh rilis `priv-<tag>-aarch64-linux-android.tar.gz` dari halaman Releases lalu jalankan `./priv`. Untuk build sendiri:
+Di Termux (aarch64), unduh rilis `priv-<tag>-aarch64-linux-android.tar.gz` dari halaman Releases — atau jalankan `./install.sh --release` di dalam repo — lalu jalankan `priv`. Untuk build sendiri:
 
 ```bash
 pkg install rust clang make git
