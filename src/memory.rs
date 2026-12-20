@@ -7,19 +7,28 @@ use crate::config::estimate_tokens;
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Data URL gambar (mis. `data:image/png;base64,...`) untuk pesan multimodal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: content.into() }
+        Self { role: "user".into(), content: content.into(), images: Vec::new() }
+    }
+    pub fn user_with_images(content: impl Into<String>, images: Vec<String>) -> Self {
+        Self { role: "user".into(), content: content.into(), images }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: content.into() }
+        Self { role: "assistant".into(), content: content.into(), images: Vec::new() }
     }
     pub fn info(content: impl Into<String>) -> Self {
-        Self { role: "info".into(), content: content.into() }
+        Self { role: "info".into(), content: content.into(), images: Vec::new() }
     }
 }
+
+/// Estimasi token untuk satu gambar (kasar, setara gambar resolusi sedang).
+pub const IMAGE_TOKEN_ESTIMATE: u32 = 1000;
 
 /// Riwayat percakapan + rolling summary.
 /// Pesan ber-role "info" hanya untuk tampilan dan tidak dikirim ke model.
@@ -58,6 +67,10 @@ impl Memory {
         self.push(ChatMessage::user(content));
     }
 
+    pub fn add_user_with_images(&mut self, content: impl Into<String>, images: Vec<String>) {
+        self.push(ChatMessage::user_with_images(content, images));
+    }
+
     pub fn add_assistant(&mut self, content: impl Into<String>) {
         self.push(ChatMessage::assistant(content));
     }
@@ -91,6 +104,7 @@ impl Memory {
             out.push(ChatMessage {
                 role: "system".into(),
                 content: format!("Ringkasan percakapan sebelumnya:\n{}", s),
+                images: Vec::new(),
             });
         }
         out.extend(self.items.iter().filter(|m| m.role != "info").cloned());
@@ -103,7 +117,12 @@ impl Memory {
     }
 
     pub fn estimated_tokens(&self) -> u32 {
-        self.llm_messages().iter().map(|m| estimate_tokens(&m.content)).sum()
+        self.llm_messages()
+            .iter()
+            .map(|m| {
+                estimate_tokens(&m.content) + m.images.len() as u32 * IMAGE_TOKEN_ESTIMATE
+            })
+            .sum()
     }
 
     pub fn needs_compaction(&self, limit_tokens: u32) -> bool {

@@ -160,8 +160,26 @@ fn render_chat(app: &mut App, f: &mut Frame, area: Rect) {
             if let Some(card) = parse_tool_card(&msg.content) {
                 let expanded = app.expanded_tools.contains(&card.id);
                 card_ids.push(card.id.clone());
+                let elapsed = if card.status == "running" {
+                    app.running_tools
+                        .iter()
+                        .find(|t| t.name == card.name)
+                        .map(|t| t.started.elapsed())
+                } else {
+                    None
+                };
                 let start = lines.len();
-                render_tool_card(&mut lines, &card, expanded, width, card_ids.len());
+                render_tool_card(&mut lines, &card, expanded, width, elapsed);
+                let count = lines.len() - start;
+                for i in 0..count {
+                    line_ids.push(if i == 0 { Some(card.id.clone()) } else { None });
+                }
+                continue;
+            }
+            if let Some(card) = parse_thinking_card(&msg.content) {
+                let expanded = app.expanded_tools.contains(&card.id);
+                let start = lines.len();
+                render_thinking_card(&mut lines, &card, expanded);
                 let count = lines.len() - start;
                 for i in 0..count {
                     line_ids.push(if i == 0 { Some(card.id.clone()) } else { None });
@@ -175,29 +193,27 @@ fn render_chat(app: &mut App, f: &mut Frame, area: Rect) {
             line_ids.push(None);
         }
     }
-    // Blok thinking/reasoning model (sementara, hanya saat streaming).
+    // Blok thinking/reasoning live (bisa dilipat dengan klik).
     if !app.reasoning_buf.trim().is_empty() {
         let start = lines.len();
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("◆ ", Style::default().fg(USER)),
-            Span::styled(
-                "Berpikir",
-                Style::default().fg(USER).add_modifier(Modifier::ITALIC),
-            ),
-        ]));
-        for raw in app.reasoning_buf.trim().lines() {
-            lines.push(Line::from(vec![
-                Span::raw("   "),
-                Span::styled(
-                    format!("│ {}", raw.trim_end()),
-                    Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-                ),
-            ]));
-        }
-        lines.push(Line::from(""));
-        for _ in start..lines.len() {
-            line_ids.push(None);
+        let elapsed = app
+            .reasoning_started
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        render_thinking_live(
+            &mut lines,
+            app.reasoning_buf.trim(),
+            app.live_thinking_open,
+            elapsed,
+            app.streaming,
+        );
+        let count = lines.len() - start;
+        for i in 0..count {
+            line_ids.push(if i == 0 {
+                Some("__live_thinking__".to_string())
+            } else {
+                None
+            });
         }
     }
 
@@ -216,46 +232,10 @@ fn render_chat(app: &mut App, f: &mut Frame, area: Rect) {
             }
         }
     }
-    if app.streaming && (!app.running_tools.is_empty() || app.pending_approval.is_some() || app.stream_buf.is_empty()) {
-        let start = lines.len();
+    if app.streaming {
         let frame = spinner_frame();
-        if !app.running_tools.is_empty() {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("◆ ", Style::default().fg(WARN)),
-                Span::styled(
-                    "Tool",
-                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            for tool in &app.running_tools {
-                let secs = tool.started.elapsed().as_secs();
-                let elapsed = if secs >= 60 {
-                    format!("{}m {:02}s", secs / 60, secs % 60)
-                } else {
-                    format!("{}s", secs)
-                };
-                let mut spans = vec![
-                    Span::raw("   "),
-                    Span::styled(
-                        format!("{} ", frame),
-                        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(tool.name.clone(), Style::default().fg(TEXT)),
-                ];
-                if !tool.detail.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {}", tool.detail),
-                        Style::default().fg(DIM),
-                    ));
-                }
-                spans.push(Span::styled(
-                    format!("  · {}", elapsed),
-                    Style::default().fg(WARN),
-                ));
-                lines.push(Line::from(spans));
-            }
-        } else if let Some((name, _)) = &app.pending_approval {
+        if let Some((name, _)) = &app.pending_approval {
+            let start = lines.len();
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled("◆ ", Style::default().fg(WARN)),
@@ -275,7 +255,14 @@ fn render_chat(app: &mut App, f: &mut Frame, area: Rect) {
                     Style::default().fg(TEXT),
                 ),
             ]));
-        } else {
+            for _ in start..lines.len() {
+                line_ids.push(None);
+            }
+        } else if app.stream_buf.trim().is_empty()
+            && app.reasoning_buf.trim().is_empty()
+            && app.running_tools.is_empty()
+        {
+            let start = lines.len();
             let secs = app.turn_started.elapsed().as_secs();
             lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -294,9 +281,9 @@ fn render_chat(app: &mut App, f: &mut Frame, area: Rect) {
                 Span::styled("AI sedang berpikir…", Style::default().fg(DIM)),
                 Span::styled(format!("  · {}s", secs), Style::default().fg(DIM)),
             ]));
-        }
-        for _ in start..lines.len() {
-            line_ids.push(None);
+            for _ in start..lines.len() {
+                line_ids.push(None);
+            }
         }
     }
 
@@ -445,36 +432,181 @@ fn push_message(lines: &mut Vec<Line<'static>>, role: &str, content: &str, width
 
 struct ToolCard {
     id: String,
-    title: String,
+    name: String,
+    status: String,
+    duration_ms: Option<u64>,
     req: String,
     res: String,
+}
+
+fn parse_duration_text(text: &str) -> Option<u64> {
+    let t = text.trim();
+    if let Some(ms) = t.strip_suffix("ms") {
+        return ms.replace(',', ".").parse::<f64>().ok().map(|v| v as u64);
+    }
+    if let Some(s) = t.strip_suffix('s') {
+        return s
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1000.0) as u64);
+    }
+    None
 }
 
 fn parse_tool_card(content: &str) -> Option<ToolCard> {
     let mut lines = content.lines();
     let head = lines.next()?;
     let id = head.strip_prefix("@toolcard ")?.to_string();
-    let title = lines.next().unwrap_or("tool").to_string();
+    let mut name = String::new();
+    let mut status = String::new();
+    let mut duration_ms = None;
     let mut req = Vec::new();
     let mut res = Vec::new();
     let mut section = 0u8;
     for line in lines {
+        if let Some(s) = line.strip_prefix("@status ") {
+            status = s.trim().to_string();
+            continue;
+        }
+        if let Some(d) = line.strip_prefix("@duration ") {
+            duration_ms = d.trim().parse::<u64>().ok();
+            continue;
+        }
         match line {
             "@request" => section = 1,
             "@result" => section = 2,
             _ => match section {
+                0 => {
+                    if name.is_empty() {
+                        name = line.to_string();
+                    }
+                }
                 1 => req.push(line),
                 2 => res.push(line),
                 _ => {}
             },
         }
     }
+    let req_text = req.join("\n");
+    let res_text = res.join("\n");
+    if status.is_empty() {
+        // Kompatibilitas dengan format kartu lama.
+        if let Some(rest) = name.strip_prefix("Menjalankan ") {
+            status = "running".to_string();
+            name = rest.trim_end_matches('…').trim().to_string();
+        } else if let Some((n, d)) = name.rsplit_once(" · ") {
+            let parsed_duration = parse_duration_text(d);
+            name = n.to_string();
+            duration_ms = parsed_duration;
+            status = if res_text.trim_start().starts_with("ERROR:") {
+                "error"
+            } else {
+                "done"
+            }
+            .to_string();
+        }
+    }
+    if status.is_empty() {
+        status = if res_text.trim().is_empty() {
+            "running".to_string()
+        } else {
+            "done".to_string()
+        };
+    }
     Some(ToolCard {
         id,
-        title,
-        req: req.join("\n"),
-        res: res.join("\n"),
+        name,
+        status,
+        duration_ms,
+        req: req_text,
+        res: res_text,
     })
+}
+
+struct ThinkingCard {
+    id: String,
+    duration_ms: u64,
+    body: String,
+}
+
+fn parse_thinking_card(content: &str) -> Option<ThinkingCard> {
+    let mut lines = content.lines();
+    let head = lines.next()?;
+    let id = head.strip_prefix("@thinking ")?.to_string();
+    let mut duration_ms = 0u64;
+    let mut body = Vec::new();
+    let mut in_body = false;
+    for line in lines {
+        if line == "@body" {
+            in_body = true;
+            continue;
+        }
+        if in_body {
+            body.push(line);
+        } else if let Ok(d) = line.trim().parse::<u64>() {
+            duration_ms = d;
+        }
+    }
+    Some(ThinkingCard {
+        id,
+        duration_ms,
+        body: body.join("\n"),
+    })
+}
+
+fn tool_glyph(name: &str) -> (&'static str, Color) {
+    let n = name.to_lowercase();
+    if n.contains("exec") || n.contains("run") || n.contains("command") || n.contains("shell") {
+        ("$", WARN)
+    } else if n.contains("read") || n.contains("list") || n.contains("search")
+        || n.contains("grep") || n.contains("glob") || n.contains("find")
+    {
+        ("⌕", TITLE)
+    } else if n.contains("write") || n.contains("edit") || n.contains("create")
+        || n.contains("delete") || n.contains("move") || n.contains("replace")
+    {
+        ("✎", USER)
+    } else if n.contains("git") {
+        ("⎇", USER)
+    } else {
+        ("⚙", ASSISTANT)
+    }
+}
+
+fn tool_arg_summary(req: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(req.trim()) else {
+        return req.lines().next().unwrap_or("").trim().to_string();
+    };
+    let Some(obj) = v.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "command", "cmd", "path", "file_path", "query", "pattern", "name", "url",
+    ] {
+        if let Some(val) = obj.get(key) {
+            let text = match val {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut out: String = one_line.chars().take(90).collect();
+            if one_line.chars().count() > 90 {
+                out.push('…');
+            }
+            return out;
+        }
+    }
+    String::new()
+}
+
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}s", secs)
+    }
 }
 
 fn render_tool_card(
@@ -482,31 +614,171 @@ fn render_tool_card(
     card: &ToolCard,
     expanded: bool,
     width: usize,
-    index: usize,
+    running_elapsed: Option<std::time::Duration>,
 ) {
     let arrow = if expanded { "▾" } else { "▸" };
-    let arrow_color = if expanded { TITLE } else { USER };
-    lines.push(Line::from(vec![
+    let arrow_color = if expanded { TITLE } else { DIM };
+    let (glyph, glyph_color) = tool_glyph(&card.name);
+    let summary = tool_arg_summary(&card.req);
+
+    let mut spans = vec![
         Span::raw("  "),
         Span::styled(
             format!("{} ", arrow),
             Style::default().fg(arrow_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("[tool {}] ", index),
-            Style::default().fg(ASSISTANT).add_modifier(Modifier::BOLD),
+            format!("{} ", glyph),
+            Style::default().fg(glyph_color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(card.title.clone(), Style::default().fg(TEXT)),
-    ]));
+        Span::styled(
+            card.name.clone(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !summary.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(summary, Style::default().fg(DIM)));
+    }
+    match card.status.as_str() {
+        "running" => {
+            let el = running_elapsed
+                .map(format_elapsed)
+                .unwrap_or_else(|| "…".to_string());
+            spans.push(Span::styled(
+                format!("  {} {}", spinner_frame(), el),
+                Style::default().fg(WARN),
+            ));
+        }
+        "error" => {
+            spans.push(Span::styled(
+                "  ✗",
+                Style::default().fg(ERROR).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(ms) = card.duration_ms {
+                spans.push(Span::styled(
+                    format!(" {}", format_duration(ms)),
+                    Style::default().fg(DIM),
+                ));
+            }
+        }
+        _ => {
+            spans.push(Span::styled(
+                "  ✓",
+                Style::default().fg(SUCCESS).add_modifier(Modifier::BOLD),
+            ));
+            if let Some(ms) = card.duration_ms {
+                spans.push(Span::styled(
+                    format!(" {}", format_duration(ms)),
+                    Style::default().fg(DIM),
+                ));
+            }
+        }
+    }
+    lines.push(Line::from(spans));
+
     if !expanded {
         return;
     }
-    push_tool_detail(lines, "Request", &card.req, width, WARN, true);
-    if card.res.trim().is_empty() {
-        push_tool_detail(lines, "Respon", "(menunggu hasil…)", width, ASSISTANT, false);
-    } else {
-        push_tool_detail(lines, "Respon", &card.res, width, ASSISTANT, false);
+    if !card.req.trim().is_empty() {
+        push_tool_detail(lines, "input", &card.req, width, WARN);
     }
+    if card.status == "running" || card.res.trim().is_empty() {
+        push_tool_detail(lines, "output", "(menunggu hasil…)", width, DIM);
+    } else {
+        let color = if card.status == "error" { ERROR } else { ASSISTANT };
+        push_tool_detail(lines, "output", &card.res, width, color);
+    }
+}
+
+fn render_thinking_header(
+    lines: &mut Vec<Line<'static>>,
+    expanded: bool,
+    suffix: Vec<Span<'static>>,
+) {
+    let arrow = if expanded { "▾" } else { "▸" };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{} ", arrow),
+            Style::default().fg(if expanded { TITLE } else { DIM }),
+        ),
+        Span::styled("✎ ", Style::default().fg(USER)),
+        Span::styled(
+            "Berpikir",
+            Style::default().fg(USER).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    spans.extend(suffix);
+    lines.push(Line::from(spans));
+}
+
+fn render_thinking_body(lines: &mut Vec<Line<'static>>, body: &str) {
+    for raw in body.lines() {
+        let content = raw.trim_end();
+        if content.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled("│ ", Style::default().fg(BORDER)),
+            Span::styled(
+                content.to_string(),
+                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+}
+
+fn render_thinking_card(lines: &mut Vec<Line<'static>>, card: &ThinkingCard, expanded: bool) {
+    let suffix = if card.duration_ms > 0 {
+        vec![Span::styled(
+            format!("  · {}", format_duration(card.duration_ms)),
+            Style::default().fg(DIM),
+        )]
+    } else {
+        Vec::new()
+    };
+    render_thinking_header(lines, expanded, suffix);
+    if expanded {
+        render_thinking_body(lines, &card.body);
+    }
+}
+
+fn render_thinking_live(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    expanded: bool,
+    elapsed: std::time::Duration,
+    streaming: bool,
+) {
+    let suffix = if streaming {
+        vec![Span::styled(
+            format!("  {} {}", spinner_frame(), format_elapsed(elapsed)),
+            Style::default().fg(USER),
+        )]
+    } else {
+        Vec::new()
+    };
+    render_thinking_header(lines, expanded, suffix);
+    if expanded {
+        render_thinking_body(lines, text);
+    }
+}
+
+fn preview_lines(text: &str, max_lines: usize) -> Vec<String> {
+    let raw: Vec<&str> = text.split('\n').collect();
+    if raw.len() <= max_lines {
+        return raw.into_iter().map(|s| s.to_string()).collect();
+    }
+    let head = 6usize;
+    let tail = max_lines.saturating_sub(head + 1);
+    let hidden = raw.len().saturating_sub(head + tail);
+    let mut out: Vec<String> = raw[..head].iter().map(|s| s.to_string()).collect();
+    out.push(format!("… {} baris disembunyikan …", hidden));
+    out.extend(raw[raw.len() - tail..].iter().map(|s| s.to_string()));
+    out
 }
 
 fn push_tool_detail(
@@ -515,36 +787,43 @@ fn push_tool_detail(
     text: &str,
     width: usize,
     color: Color,
-    json: bool,
 ) {
     lines.push(Line::from(vec![
-        Span::raw("     "),
+        Span::raw("    "),
+        Span::styled("│ ", Style::default().fg(BORDER)),
         Span::styled(
-            format!("├─ {} ", label),
+            label.to_string(),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
     ]));
-    let pretty = if json {
-        None
-    } else {
-        serde_json::from_str::<serde_json::Value>(text.trim())
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-    };
+    let pretty = serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok());
     let text = pretty.as_deref().unwrap_or(text);
-    let json = json || pretty.is_some();
-    let max_inner = width.saturating_sub(9).max(8);
-    for raw in text.split('\n') {
-        let chunks = split_by_width(raw, max_inner);
+    let is_json = pretty.is_some();
+    let max_inner = width.saturating_sub(8).max(8);
+    for raw in preview_lines(text, 20) {
+        if raw.starts_with("… ") && raw.ends_with(" …") {
+            lines.push(Line::from(vec![
+                Span::raw("    "),
+                Span::styled("│ ", Style::default().fg(BORDER)),
+                Span::styled(raw, Style::default().fg(DIM).add_modifier(Modifier::ITALIC)),
+            ]));
+            continue;
+        }
+        let chunks = split_by_width(&raw, max_inner);
         for chunk in chunks {
             let mut spans = vec![
-                Span::raw("     "),
+                Span::raw("    "),
                 Span::styled("│ ", Style::default().fg(BORDER)),
             ];
-            let styled = if json {
+            let styled = if is_json {
                 highlight_code(&chunk, "json")
             } else {
-                vec![Span::styled(chunk.clone(), Style::default().fg(TEXT).bg(CODE_BG))]
+                vec![Span::styled(
+                    chunk.clone(),
+                    Style::default().fg(TEXT).bg(CODE_BG),
+                )]
             };
             spans.extend(styled);
             let used = UnicodeWidthStr::width(chunk.as_str());
@@ -555,7 +834,7 @@ fn push_tool_detail(
             lines.push(Line::from(spans));
         }
     }
-    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(""));
 }
 
 /// Render markdown dasar: blok kode ber-nomor + highlight ringan, **bold**, `inline code`, # judul.
@@ -716,7 +995,8 @@ fn split_by_width(s: &str, max: usize) -> Vec<String> {
 }
 
 /// Bungkus setiap Line agar lebar tampilannya tidak melebihi max_width.
-/// Gaya tiap span dipertahankan; lanjutan baris mulai dari kolom 0.
+/// Gaya tiap span dipertahankan dan indentasi awal diulang pada baris lanjutan
+/// (hanging indent) agar teks tetap sejajar dengan margin percakapan.
 fn wrap_lines_with_ids(
     lines: Vec<Line<'static>>,
     ids: Vec<Option<String>>,
@@ -745,15 +1025,39 @@ fn wrap_lines_with_ids(
                 units.push((ch, span.style));
             }
         }
+
+        let mut lead_chars = 0usize;
+        let mut lead_w = 0usize;
+        for (ch, _) in &units {
+            if *ch == ' ' {
+                lead_chars += 1;
+                lead_w += 1;
+            } else {
+                break;
+            }
+        }
+        if lead_chars >= units.len() || lead_w + 8 >= max_width {
+            lead_chars = 0;
+            lead_w = 0;
+        }
+        let lead_style = units.first().map(|(_, st)| *st).unwrap_or_default();
+
         let mut idx = 0usize;
+        let mut first = true;
         while idx < units.len() {
+            let avail = if first {
+                max_width
+            } else {
+                max_width.saturating_sub(lead_w)
+            };
+            let start = idx;
             let mut w = 0usize;
             let mut end = idx;
             let mut last_space: Option<usize> = None;
             while end < units.len() {
                 let (ch, _) = units[end];
                 let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w + cw > max_width && end > idx {
+                if w + cw > avail && end > start {
                     break;
                 }
                 w += cw;
@@ -764,16 +1068,32 @@ fn wrap_lines_with_ids(
             }
             let cut = if end < units.len() {
                 match last_space {
-                    Some(ws) if ws > idx => ws,
-                    _ => end.max(idx + 1),
+                    Some(ws) if ws > start => ws,
+                    _ => end.max(start + 1),
                 }
             } else {
                 end
             };
+            let mut from = start;
+            if !first {
+                while from < cut && units[from].0 == ' ' {
+                    from += 1;
+                }
+            }
+            if from >= cut && !first {
+                idx = cut;
+                while idx < units.len() && units[idx].0 == ' ' {
+                    idx += 1;
+                }
+                continue;
+            }
             let mut spans: Vec<Span<'static>> = Vec::new();
+            if !first && lead_chars > 0 {
+                spans.push(Span::styled(" ".repeat(lead_w), lead_style));
+            }
             let mut buf = String::new();
             let mut cur_style: Option<Style> = None;
-            for (ch, style) in &units[idx..cut] {
+            for (ch, style) in &units[from..cut] {
                 if let Some(st) = cur_style {
                     if st != *style {
                         spans.push(Span::styled(std::mem::take(&mut buf), st));
@@ -794,6 +1114,7 @@ fn wrap_lines_with_ids(
             while idx < units.len() && units[idx].0 == ' ' {
                 idx += 1;
             }
+            first = false;
         }
     }
     out
@@ -1104,11 +1425,12 @@ fn legend_line(width: u16, color: Color, label: &str, value: String) -> Line<'st
 }
 
 fn render_sesi(app: &App, f: &mut Frame, area: Rect) {
-    let block = panel_block("Sesi");
+    let block = panel_block(if app.streaming { "Sesi · live" } else { "Sesi" });
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let stats = &app.stats;
+    let live = app.live_stats();
+    let stats = &live;
     let cache_pct = if stats.input_tokens > 0 {
         stats.cache_tokens as f64 / stats.input_tokens as f64 * 100.0
     } else {
@@ -1149,18 +1471,30 @@ fn render_sesi(app: &App, f: &mut Frame, area: Rect) {
 }
 
 fn render_konteks(app: &App, f: &mut Frame, area: Rect) {
-    let block = panel_block("Konteks");
+    let block = panel_block(if app.streaming { "Konteks · live" } else { "Konteks" });
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     let ctx = app.config.effective_context();
-    let (sys_t, tool_t, hist_t, res_t) = match &app.last_breakdown {
-        Some(b) => (
-            b.system_tokens,
-            b.tool_tokens,
-            b.history_tokens,
-            b.tool_result_tokens,
-        ),
+    let base = if app.streaming {
+        app.live_breakdown.as_ref().or(app.last_breakdown.as_ref())
+    } else {
+        app.last_breakdown.as_ref()
+    };
+    let (sys_t, tool_t, hist_t, res_t) = match base {
+        Some(b) => {
+            let live_out = if app.streaming && !app.call_usage_known {
+                app.live_output_est as u32
+            } else {
+                0
+            };
+            (
+                b.system_tokens,
+                b.tool_tokens,
+                b.history_tokens.saturating_add(live_out),
+                b.tool_result_tokens,
+            )
+        }
         None => (0, 0, 0, 0),
     };
     let used = sys_t + tool_t + hist_t + res_t;
@@ -1434,7 +1768,7 @@ fn render_input(app: &App, f: &mut Frame, area: Rect) {
             }
             // Pecah baris berdasarkan token paste agar token tampil pink.
             let mut tokens: Vec<(usize, usize, String)> = Vec::new();
-            for key in app.pastes.keys() {
+            for key in app.pastes.keys().chain(app.pending_images.keys()) {
                 let mut from = 0usize;
                 while let Some(pos) = part[from..].find(key.as_str()) {
                     let start = from + pos;

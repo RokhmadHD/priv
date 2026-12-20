@@ -1,7 +1,7 @@
 use crate::chat::{ChatClient, StreamResult, Usage};
 use crate::config::{estimate_tokens, Config};
 use crate::mcp::{McpClient, McpTool};
-use crate::memory::ChatMessage;
+use crate::memory::{ChatMessage, IMAGE_TOKEN_ESTIMATE};
 use crate::tools;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,19 @@ pub enum AppEvent {
     Reasoning(String),
     ReasoningReset,
     ToolStatus(String),
+    /// Komposisi konteks (estimasi) untuk panggilan LLM yang sedang berjalan.
+    CallStarted {
+        sys_tokens: u64,
+        tool_tokens: u64,
+        history_tokens: u64,
+        tool_result_tokens: u64,
+    },
+    /// Pemakaian token aktual satu panggilan LLM (dari provider).
+    CallUsage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+    },
     Done {
         prompt_tokens: u64,
         completion_tokens: u64,
@@ -138,8 +151,20 @@ pub fn run_turn(
         if m.role == "info" {
             continue;
         }
-        history_tokens += estimate_tokens(&m.content) as u64;
-        messages.push(json!({ "role": m.role, "content": m.content }));
+        history_tokens += estimate_tokens(&m.content) as u64
+            + m.images.len() as u64 * IMAGE_TOKEN_ESTIMATE as u64;
+        if m.images.is_empty() {
+            messages.push(json!({ "role": m.role, "content": m.content }));
+        } else {
+            let mut parts: Vec<Value> = vec![json!({ "type": "text", "text": m.content })];
+            for img in &m.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": img }
+                }));
+            }
+            messages.push(json!({ "role": m.role, "content": parts }));
+        }
     }
 
     let mut tools_json: Vec<Value> = routed_tools.iter().map(tools::to_openai_tool).collect();
@@ -173,7 +198,7 @@ pub fn run_turn(
     let mut tool_result_tokens = 0u64;
     let mut tool_cache: HashMap<String, String> = HashMap::new();
 
-    for step in 0..cfg.max_steps {
+    for _step in 0..cfg.max_steps {
         // Buang isi panjang dari hasil tool langkah sebelumnya agar hemat token.
         for &idx in &old_tool_indices {
             if let Some(msg) = messages.get_mut(idx) {
@@ -187,6 +212,13 @@ pub fn run_turn(
         }
         old_tool_indices.clear();
 
+        let (sys_est, hist_est, res_est) = estimate_context(&messages);
+        let _ = tx.send(AppEvent::CallStarted {
+            sys_tokens: sys_est,
+            tool_tokens,
+            history_tokens: hist_est,
+            tool_result_tokens: res_est,
+        });
         let result = call_with_retry(
             &client,
             &model,
@@ -207,6 +239,11 @@ pub fn run_turn(
             }
         };
 
+        let _ = tx.send(AppEvent::CallUsage {
+            prompt_tokens: result.usage.prompt_tokens,
+            completion_tokens: result.usage.completion_tokens,
+            cached_tokens: result.usage.cached_tokens,
+        });
         calls += 1;
         let usage: &Usage = &result.usage;
         prompt_tokens += usage.prompt_tokens;
@@ -368,6 +405,13 @@ pub fn run_turn(
             "role": "system",
             "content": "Batas langkah tercapai. Jangan memanggil tool lagi. Berikan jawaban akhir sekarang berdasarkan hasil tool yang sudah ada, dan jelaskan apa yang sudah selesai dan apa yang belum."
         }));
+        let (sys_est, hist_est, res_est) = estimate_context(&messages);
+        let _ = tx.send(AppEvent::CallStarted {
+            sys_tokens: sys_est,
+            tool_tokens,
+            history_tokens: hist_est,
+            tool_result_tokens: res_est,
+        });
         match call_with_retry(
             &client,
             &model,
@@ -380,6 +424,11 @@ pub fn run_turn(
             &tx,
         ) {
             Ok(r) => {
+                let _ = tx.send(AppEvent::CallUsage {
+                    prompt_tokens: r.usage.prompt_tokens,
+                    completion_tokens: r.usage.completion_tokens,
+                    cached_tokens: r.usage.cached_tokens,
+                });
                 calls += 1;
                 prompt_tokens += r.usage.prompt_tokens;
                 completion_tokens += r.usage.completion_tokens;
@@ -409,6 +458,48 @@ pub fn run_turn(
         history_tokens,
         tool_result_tokens,
     });
+}
+
+/// Estimasi komposisi konteks dari daftar pesan: (system, riwayat, hasil tool).
+fn message_content_tokens(msg: &Value) -> u64 {
+    match msg.get("content") {
+        Some(Value::String(s)) => estimate_tokens(s) as u64,
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|part| match part.get("type").and_then(|t| t.as_str()) {
+                Some("image_url") => IMAGE_TOKEN_ESTIMATE as u64,
+                _ => part
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| estimate_tokens(t) as u64)
+                    .unwrap_or(0),
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn estimate_context(messages: &[Value]) -> (u64, u64, u64) {
+    let mut sys = 0u64;
+    let mut hist = 0u64;
+    let mut res = 0u64;
+    for msg in messages {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let tokens = message_content_tokens(msg);
+        match role {
+            "system" => sys += tokens,
+            "tool" => res += tokens,
+            _ => {
+                hist += tokens;
+                if let Some(calls) = msg.get("tool_calls") {
+                    if let Ok(text) = serde_json::to_string(calls) {
+                        hist += estimate_tokens(&text) as u64;
+                    }
+                }
+            }
+        }
+    }
+    (sys, hist, res)
 }
 
 fn call_with_retry(

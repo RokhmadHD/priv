@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use crate::agent::{self, AppEvent};
-use crate::config::Config;
+use crate::config::{estimate_tokens, Config};
 use crate::database::Database;
 use crate::logger::{TokenBreakdown, TokenLogger};
 use crate::mcp::McpClient;
@@ -57,29 +57,7 @@ pub struct ToolRun {
 
 pub struct RunningTool {
     pub name: String,
-    pub detail: String,
     pub started: std::time::Instant,
-}
-
-fn tool_detail(arguments: &str) -> String {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return String::new();
-    };
-    let obj = match v.as_object() {
-        Some(o) => o,
-        None => return String::new(),
-    };
-    for key in ["command", "cmd", "path", "file_path", "query", "pattern", "name"] {
-        if let Some(val) = obj.get(key) {
-            let text = match val {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            return truncate_chars(&one_line, 60);
-        }
-    }
-    String::new()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +76,8 @@ pub struct App {
     pub input: String,
     pub input_cursor: usize,
     pub pastes: HashMap<String, String>,
+    /// Token input -> data URL gambar yang menunggu dikirim.
+    pub pending_images: HashMap<String, String>,
     pub palette_index: usize,
     pub follow_bottom: bool,
     pub scroll_offset: u16,
@@ -128,6 +108,17 @@ pub struct App {
     approval_rx: Arc<Mutex<Receiver<bool>>>,
     pub logger: TokenLogger,
     pub last_breakdown: Option<TokenBreakdown>,
+    /// Breakdown konteks live untuk panggilan LLM yang sedang berlangsung.
+    pub live_breakdown: Option<TokenBreakdown>,
+    pub turn_prompt: u64,
+    pub turn_completion: u64,
+    pub turn_cached: u64,
+    pub turn_calls: u64,
+    pub call_usage_known: bool,
+    pub live_output_est: u64,
+    live_stream_chars: usize,
+    pub live_thinking_open: bool,
+    pub reasoning_started: Option<std::time::Instant>,
     pub expanded_tools: HashSet<String>,
     pub tool_hit_rows: Vec<(usize, String)>,
     pub tool_card_ids: Vec<String>,
@@ -179,6 +170,7 @@ impl App {
             input: String::new(),
             input_cursor: 0,
             pastes: HashMap::new(),
+            pending_images: HashMap::new(),
             palette_index: 0,
             follow_bottom: true,
             scroll_offset: 0,
@@ -207,6 +199,16 @@ impl App {
             approval_rx,
             logger,
             last_breakdown: None,
+            live_breakdown: None,
+            turn_prompt: 0,
+            turn_completion: 0,
+            turn_cached: 0,
+            turn_calls: 0,
+            call_usage_known: true,
+            live_output_est: 0,
+            live_stream_chars: 0,
+            live_thinking_open: true,
+            reasoning_started: None,
             expanded_tools: HashSet::new(),
             tool_hit_rows: Vec::new(),
             tool_card_ids: Vec::new(),
@@ -278,6 +280,10 @@ impl App {
             if last > 0 {
                 self.toggle_tool_card(last);
             }
+            return;
+        }
+        if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.attach_clipboard_image();
             return;
         }
         let palette_len = self.palette_matches().len();
@@ -414,6 +420,7 @@ impl App {
         self.input_cursor = value.len();
         self.input = value;
         self.pastes.clear();
+        self.pending_images.clear();
     }
 
     /// Tangani teks hasil paste (bracketed paste). Teks panjang/multi-baris
@@ -450,16 +457,75 @@ impl App {
         self.palette_index = 0;
     }
 
+    /// Baca gambar dari clipboard dan sisipkan sebagai token di input.
+    /// Gambar dikirim ke model sebagai bagian multimodal saat pesan dikirim.
+    pub fn attach_clipboard_image(&mut self) {
+        if self.pending_approval.is_some() {
+            return;
+        }
+        match read_clipboard_image() {
+            Ok(bytes) => {
+                let kb = (bytes.len() as f64 / 1024.0).ceil() as u64;
+                let size_text = if kb >= 1024 {
+                    format!("{:.1} MB", kb as f64 / 1024.0).replace('.', ",")
+                } else {
+                    format!("{} KB", kb.max(1))
+                };
+                let mut token = format!("[Gambar: {}]", size_text);
+                if self.pending_images.contains_key(&token) {
+                    let mut n = 2;
+                    loop {
+                        let cand = format!("[Gambar {}: {}]", n, size_text);
+                        if !self.pending_images.contains_key(&cand)
+                            && !self.pastes.contains_key(&cand)
+                        {
+                            token = cand;
+                            break;
+                        }
+                        n += 1;
+                    }
+                }
+                let mime = detect_image_mime(&bytes);
+                let data_url = format!(
+                    "data:{};base64,{}",
+                    mime,
+                    base64_encode_bytes(&bytes)
+                );
+                self.pending_images.insert(token.clone(), data_url);
+                self.insert_str_at_cursor(&token);
+                self.status = format!("Gambar {} ditambahkan dari clipboard.", size_text);
+                self.palette_index = 0;
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    /// Ambil data URL gambar yang tokennya muncul di input, berurutan sesuai posisi.
+    fn images_in_input(&self, text: &str) -> Vec<String> {
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for key in self.pending_images.keys() {
+            if let Some(pos) = text.find(key.as_str()) {
+                if let Some(url) = self.pending_images.get(key) {
+                    found.push((pos, url.clone()));
+                }
+            }
+        }
+        found.sort_by_key(|(p, _)| *p);
+        found.into_iter().map(|(_, url)| url).collect()
+    }
+
     fn insert_str_at_cursor(&mut self, s: &str) {
         let at = self.input_cursor.min(self.input.len());
         self.input.insert_str(at, s);
         self.input_cursor = at + s.len();
     }
 
-    /// Rentang byte semua token paste di input: (awal, akhir, token).
+    /// Rentang byte semua token (paste teks & gambar) di input: (awal, akhir, token).
     fn paste_spans(&self) -> Vec<(usize, usize, String)> {
         let mut spans = Vec::new();
-        for key in self.pastes.keys() {
+        for key in self.pastes.keys().chain(self.pending_images.keys()) {
             let mut from = 0usize;
             while let Some(pos) = self.input[from..].find(key.as_str()) {
                 let start = from + pos;
@@ -498,6 +564,7 @@ impl App {
         self.input_cursor = start;
         if !self.input.contains(key) {
             self.pastes.remove(key);
+            self.pending_images.remove(key);
         }
     }
 
@@ -573,6 +640,10 @@ impl App {
     }
 
     fn toggle_tool_id(&mut self, id: String) {
+        if id == "__live_thinking__" {
+            self.live_thinking_open = !self.live_thinking_open;
+            return;
+        }
         if !self.expanded_tools.remove(&id) {
             self.expanded_tools.insert(id);
         }
@@ -793,9 +864,14 @@ impl App {
             return;
         }
 
+        let images = self.images_in_input(&self.input);
         self.set_input(String::new());
         self.session_dirty = true;
-        self.memory.add_user(text.clone());
+        if images.is_empty() {
+            self.memory.add_user(text.clone());
+        } else {
+            self.memory.add_user_with_images(text.clone(), images);
+        }
         self.follow_bottom = true;
 
         self.start_turn(&text);
@@ -838,6 +914,16 @@ impl App {
         self.turn_started = std::time::Instant::now();
         self.stream_buf.clear();
         self.reasoning_buf.clear();
+        self.reasoning_started = None;
+        self.live_breakdown = None;
+        self.turn_prompt = 0;
+        self.turn_completion = 0;
+        self.turn_cached = 0;
+        self.turn_calls = 0;
+        self.call_usage_known = true;
+        self.live_output_est = 0;
+        self.live_stream_chars = 0;
+        self.live_thinking_open = true;
         self.status = format!("Menghubungi {}…", model);
 
         let tx = self.tx.clone();
@@ -1123,27 +1209,129 @@ impl App {
         });
     }
 
+    /// Simpan reasoning yang sudah selesai ke riwayat sebagai kartu lipat.
+    fn archive_reasoning(&mut self) {
+        let text = self.reasoning_buf.trim().to_string();
+        self.reasoning_buf.clear();
+        let started = self.reasoning_started.take();
+        if text.is_empty() {
+            return;
+        }
+        let duration_ms = started
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let id = format!("think-{}-{}", self.turn_calls, now);
+        self.memory
+            .add_info(format!("@thinking {}\n{}\n@body\n{}", id, duration_ms, text));
+        self.session_dirty = true;
+    }
+
+    fn refresh_live_output_est(&mut self) {
+        if self.call_usage_known {
+            self.live_output_est = 0;
+        } else {
+            self.live_output_est = (self.live_stream_chars as f32 / 4.0).ceil() as u64;
+        }
+    }
+
+    fn live_prompt_estimate(&self) -> u64 {
+        match &self.live_breakdown {
+            Some(b) => {
+                (b.system_tokens + b.tool_tokens + b.history_tokens + b.tool_result_tokens) as u64
+            }
+            None => self.memory.estimated_tokens() as u64,
+        }
+    }
+
+    /// Statistik sesi termasuk estimasi live selama streaming.
+    pub fn live_stats(&self) -> Stats {
+        if !self.streaming {
+            return self.stats.clone();
+        }
+        let mut s = self.stats.clone();
+        s.input_tokens += self.turn_prompt;
+        if !self.call_usage_known {
+            s.input_tokens += self.live_prompt_estimate();
+        }
+        s.output_tokens += self.turn_completion;
+        if !self.call_usage_known {
+            s.output_tokens += self.live_output_est;
+        }
+        s.cache_tokens += self.turn_cached;
+        s.call_count += self.turn_calls;
+        s
+    }
+
     /// Proses event dari thread agent dan kompaksi.
     pub fn poll_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Chunk(s) => {
+                    // Saat jawaban mulai mengalir, lipat blok berpikir menjadi
+                    // kartu riwayat agar jawaban langsung terlihat.
+                    if !self.reasoning_buf.trim().is_empty() {
+                        self.archive_reasoning();
+                    }
+                    self.live_stream_chars += s.chars().count();
+                    self.refresh_live_output_est();
                     self.stream_buf.push_str(&s);
                     self.follow_bottom = true;
                 }
                 AppEvent::StreamReset(s) => {
+                    self.archive_reasoning();
                     self.stream_buf = s;
                     self.follow_bottom = true;
                 }
                 AppEvent::Reasoning(s) => {
+                    if self.reasoning_started.is_none() {
+                        self.reasoning_started = Some(std::time::Instant::now());
+                    }
+                    self.live_stream_chars += s.chars().count();
+                    self.refresh_live_output_est();
                     self.reasoning_buf.push_str(&s);
                     self.follow_bottom = true;
                 }
                 AppEvent::ReasoningReset => {
-                    self.reasoning_buf.clear();
+                    self.archive_reasoning();
                 }
                 AppEvent::ToolStatus(s) => {
                     self.status = s;
+                }
+                AppEvent::CallStarted {
+                    sys_tokens,
+                    tool_tokens,
+                    history_tokens,
+                    tool_result_tokens,
+                } => {
+                    let total = sys_tokens + tool_tokens + history_tokens + tool_result_tokens;
+                    self.live_breakdown = Some(TokenBreakdown {
+                        system_tokens: sys_tokens as u32,
+                        tool_tokens: tool_tokens as u32,
+                        history_tokens: history_tokens as u32,
+                        tool_result_tokens: tool_result_tokens as u32,
+                        output_tokens: 0,
+                        total_tokens: total as u32,
+                        cache_hit: false,
+                    });
+                    self.call_usage_known = false;
+                    self.live_output_est = 0;
+                    self.live_stream_chars = 0;
+                    self.turn_calls += 1;
+                }
+                AppEvent::CallUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                } => {
+                    self.turn_prompt += prompt_tokens;
+                    self.turn_completion += completion_tokens;
+                    self.turn_cached += cached_tokens;
+                    self.call_usage_known = true;
+                    self.live_output_est = 0;
                 }
                 AppEvent::Done {
                     prompt_tokens,
@@ -1155,14 +1343,23 @@ impl App {
                     history_tokens,
                     tool_result_tokens,
                 } => {
+                    self.archive_reasoning();
                     if !self.stream_buf.is_empty() {
                         self.memory.add_assistant(self.stream_buf.clone());
                     }
                     self.stream_buf.clear();
-                    self.reasoning_buf.clear();
                     self.streaming = false;
                     self.running_tools.clear();
                     self.status = "Siap".to_string();
+                    self.live_breakdown = None;
+                    self.turn_prompt = 0;
+                    self.turn_completion = 0;
+                    self.turn_cached = 0;
+                    self.turn_calls = 0;
+                    self.call_usage_known = true;
+                    self.live_output_est = 0;
+                    self.live_stream_chars = 0;
+                    self.live_thinking_open = true;
 
                     self.stats.input_tokens += prompt_tokens;
                     self.stats.output_tokens += completion_tokens;
@@ -1191,6 +1388,18 @@ impl App {
                     self.compacting = false;
                     self.status = "Siap".to_string();
                     self.memory.apply_compaction(summary, keep);
+                    // Segarkan breakdown konteks agar sidebar langsung
+                    // mencerminkan riwayat yang baru diringkas.
+                    let hist_tokens = self.memory.estimated_tokens();
+                    if let Some(b) = &mut self.last_breakdown {
+                        b.history_tokens = hist_tokens;
+                        b.tool_result_tokens = 0;
+                        b.total_tokens = b.system_tokens
+                            + b.tool_tokens
+                            + b.history_tokens
+                            + b.tool_result_tokens
+                            + b.output_tokens;
+                    }
                     self.info("Riwayat lama telah diringkas.");
                     self.follow_bottom = true;
                     self.auto_save();
@@ -1200,20 +1409,16 @@ impl App {
                     name,
                     arguments,
                 } => {
-                    let detail = tool_detail(&arguments);
                     self.running_tools.push(RunningTool {
                         name: name.clone(),
-                        detail,
                         started: std::time::Instant::now(),
                     });
                     let req = serde_json::from_str::<serde_json::Value>(&arguments)
                         .ok()
                         .and_then(|v| serde_json::to_string_pretty(&v).ok())
                         .unwrap_or(arguments);
-                    let title = format!("Menjalankan {}…", name);
-                    self.memory.add_info(tool_card(
-                        &id, &title, &req, "",
-                    ));
+                    self.memory
+                        .add_info(tool_card(&id, &name, "running", None, &req, ""));
                     self.follow_bottom = true;
                 }
                 AppEvent::ToolUsed {
@@ -1230,7 +1435,6 @@ impl App {
                     } else {
                         self.tool_history.push((name.clone(), 1));
                     }
-                    let title = format!("{} · {}", name, format_duration_ms(duration_ms));
                     let res = truncate_chars(&output, 6000);
                     let mut req = String::new();
                     for m in self.memory.display().iter().rev() {
@@ -1241,7 +1445,20 @@ impl App {
                             break;
                         }
                     }
-                    self.memory.update_tool_card(&id, tool_card(&id, &title, &req, &res));
+                    let status = if output.trim_start().starts_with("ERROR:") {
+                        "error"
+                    } else {
+                        "done"
+                    };
+                    self.memory.update_tool_card(
+                        &id,
+                        tool_card(&id, &name, status, Some(duration_ms), &req, &res),
+                    );
+                    if let Some(b) = &mut self.live_breakdown {
+                        let t = estimate_tokens(&output) as u32;
+                        b.tool_result_tokens = b.tool_result_tokens.saturating_add(t);
+                        b.total_tokens = b.total_tokens.saturating_add(t);
+                    }
                     self.tool_runs.push(ToolRun {
                         name,
                         duration_ms,
@@ -1263,10 +1480,19 @@ impl App {
                     self.info(s);
                 }
                 AppEvent::Error(s) => {
+                    self.archive_reasoning();
                     self.streaming = false;
                     self.compacting = false;
                     self.running_tools.clear();
                     self.stream_buf.clear();
+                    self.live_breakdown = None;
+                    self.turn_prompt = 0;
+                    self.turn_completion = 0;
+                    self.turn_cached = 0;
+                    self.turn_calls = 0;
+                    self.call_usage_known = true;
+                    self.live_output_est = 0;
+                    self.live_stream_chars = 0;
                     self.status = "Error".to_string();
                     self.info(format!("Error: {}", s));
                 }
@@ -1319,22 +1545,31 @@ fn help_text() -> &'static str {
      /ingat <fakta> - simpan fakta ke memori jangka panjang\n\
      /quit - keluar\n\n\
      Ketik / atau Ctrl+K untuk membuka daftar perintah (↑↓ pilih, Enter/Tab jalankan).\n\n\
-     Tool: Ctrl+T buka/tutup kartu tool terakhir, Alt+1..9 kartu bernomor.
-     Navigasi: Enter kirim, Shift+Enter baris baru, PgUp/PgDn scroll, Ctrl+Q keluar."
+     Tool: Ctrl+T buka/tutup kartu tool terakhir, Alt+1..9 kartu tool ke-N. Klik baris tool/berpikir untuk buka/tutup.
+     Gambar: Ctrl+V tempel gambar dari clipboard (PNG/JPEG/WebP).\n     Navigasi: Enter kirim, Shift+Enter baris baru, PgUp/PgDn scroll, Ctrl+Q keluar."
 }
 
 
-fn tool_card(id: &str, title: &str, req: &str, res: &str) -> String {
-    format!("@toolcard {}\n{}\n@request\n{}\n@result\n{}", id, title, req, res)
+fn tool_card(
+    id: &str,
+    name: &str,
+    status: &str,
+    duration_ms: Option<u64>,
+    req: &str,
+    res: &str,
+) -> String {
+    let mut s = format!("@toolcard {}\n{}\n@status {}\n", id, name, status);
+    if let Some(ms) = duration_ms {
+        s.push_str(&format!("@duration {}\n", ms));
+    }
+    s.push_str(&format!("@request\n{}\n@result\n{}", req, res));
+    s
 }
 
 fn extract_request(content: &str) -> String {
-    let mut lines = content.lines();
-    let _ = lines.next();
-    let _ = lines.next();
     let mut out = Vec::new();
     let mut in_req = false;
-    for line in lines {
+    for line in content.lines().skip(1) {
         if line == "@request" {
             in_req = true;
             continue;
@@ -1356,14 +1591,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push_str("\n… (dipotong)");
         out
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    if ms >= 1000 {
-        format!("{:.1}s", ms as f64 / 1000.0).replace('.', ",")
-    } else {
-        format!("{}ms", ms)
     }
 }
 
@@ -1427,8 +1654,11 @@ fn col_to_byte(s: &str, col: usize) -> usize {
 }
 
 fn base64_encode(input: &str) -> String {
+    base64_encode_bytes(input.as_bytes())
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -1449,6 +1679,79 @@ fn base64_encode(input: &str) -> String {
         }
     }
     out
+}
+
+fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+fn run_clipboard_cmd(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+/// Baca gambar dari clipboard sistem (Wayland `wl-paste` atau X11 `xclip`).
+fn read_clipboard_image() -> Result<Vec<u8>, String> {
+    let mut bytes: Option<Vec<u8>> = None;
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Some(types) = run_clipboard_cmd("wl-paste", &["--list-types"]) {
+            let types = String::from_utf8_lossy(&types).to_lowercase();
+            for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+                if types.lines().any(|l| l.trim() == mime) {
+                    if let Some(data) =
+                        run_clipboard_cmd("wl-paste", &["--type", mime, "--no-newline"])
+                    {
+                        bytes = Some(data);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if bytes.is_none() {
+        for mime in ["image/png", "image/jpeg", "image/webp"] {
+            if let Some(data) = run_clipboard_cmd(
+                "xclip",
+                &["-selection", "clipboard", "-t", mime, "-o"],
+            ) {
+                bytes = Some(data);
+                break;
+            }
+        }
+    }
+
+    let data = bytes.ok_or_else(|| {
+        "Clipboard tidak berisi gambar (butuh wl-paste di Wayland atau xclip di X11).".to_string()
+    })?;
+    if data.len() > 8 * 1024 * 1024 {
+        return Err(format!(
+            "Gambar terlalu besar ({} KB, maksimal 8 MB).",
+            data.len() / 1024
+        ));
+    }
+    let valid = data.starts_with(&[0x89, b'P', b'N', b'G'])
+        || data.starts_with(&[0xff, 0xd8, 0xff])
+        || data.starts_with(b"GIF8")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP");
+    if !valid {
+        return Err("Data clipboard bukan gambar yang didukung (PNG/JPEG/GIF/WebP).".to_string());
+    }
+    Ok(data)
 }
 
 
