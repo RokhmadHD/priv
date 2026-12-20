@@ -37,6 +37,16 @@ cargo build --release
 
 Konfigurasi dicari di `~/.config/priv/config.json` (bisa diubah lewat env `PRIV_CONFIG`). Salin dari `config.example.json` jika belum ada.
 
+### Termux (Android)
+
+Di Termux (aarch64), unduh rilis `priv-<tag>-aarch64-linux-android.tar.gz` dari halaman Releases lalu jalankan `./priv`. Untuk build sendiri:
+
+```bash
+pkg install rust clang make git
+cargo build --release   # siapkan puluhan menit di HP
+./target/release/priv
+```
+
 ## Konfigurasi
 
 Lihat `config.example.json`. Field penting:
